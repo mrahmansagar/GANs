@@ -318,7 +318,7 @@ def train_cycleGAN(disA, disB, genA2B, genB2A, cganA2B, cganB2A, dataA, dataB,
         genA2B_loss, _, _, _, _ = cganA2B.train_on_batch([X_realA, X_realB], [y_realB, X_realB, X_realA, X_realB])
         # train the discriminator model for B 
         disB_loss1 = disB.train_on_batch(X_realB, y_realB)
-        disB_loss2 = disB.train_on_batch(X_realB, y_fakeB)
+        disB_loss2 = disB.train_on_batch(X_fakeB, y_fakeB)
         
         
         # train the generator model to generate from domain B to A
