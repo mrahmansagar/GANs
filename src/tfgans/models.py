@@ -7,7 +7,9 @@ PhD Researcher | MPI-NAT Goettingen, Germany
 """
 
 # importing necessary libraries 
-import os 
+import os
+import json
+import h5py
 import numpy as np
 from datetime import datetime
 
@@ -141,6 +143,11 @@ def build_gan(generator, discriminator, optimizer=Adam, lr=0.0002, beta1=0.5,
     """
     
     #Discriminator is trained separately. So set to not trainable.
+    # Create Adam's slots for the standalone discriminator before freezing it.
+    dis_optimizer = getattr(discriminator, 'optimizer', None)
+    if hasattr(dis_optimizer, 'build'):
+        with discriminator.distribute_strategy.scope():
+            dis_optimizer.build(discriminator.trainable_variables)
     discriminator.trainable = False
     # connect generator and discriminator
     model = Sequential()
@@ -152,17 +159,39 @@ def build_gan(generator, discriminator, optimizer=Adam, lr=0.0002, beta1=0.5,
     return model
 
 
-# trainig of gan model 
-# Each batch is selected randomly from the entire dataset while training 
-def train_gan(generator, discriminator, gan, data, latent_dim, batch_size=128, 
-              epochs=100, summary_interval=10, name='GAN'):
-    """
-    Train a Generative Adversarial Network (GAN). 
-    Each batch is selected randomly from the entire dataset while training   
+def _save_checkpoint(gan, folder, epoch, config):
+    temporary = os.path.join(folder, 'checkpoint.tmp.weights.h5')
+    gan.save_weights(temporary)
+    with h5py.File(temporary, 'r+') as weights:
+        state = weights.create_group('training_state')
+        state.attrs['epoch'] = epoch
+        state.attrs.update(config)
+        kind, keys, position, has_gauss, cached = np.random.get_state()
+        state.attrs['numpy_rng'] = json.dumps([kind, keys.tolist(), position, has_gauss, cached])
+    os.replace(temporary, os.path.join(folder, 'checkpoint.weights.h5'))
 
-    This function trains a GAN by alternating between training the discriminator
-    and the generator. It iterates through the specified number of epochs and
-    updates the models using the given data.
+
+def _restore_checkpoint(gan, folder, config):
+    path = os.path.join(folder, 'checkpoint.weights.h5')
+    with h5py.File(path, 'r') as weights:
+        state = weights['training_state']
+        for key, value in config.items():
+            if state.attrs[key] != value:
+                raise ValueError(f'Cannot resume: {key} differs from the saved checkpoint.')
+        epoch = int(state.attrs['epoch'])
+        rng = json.loads(state.attrs['numpy_rng'])
+
+    with gan.distribute_strategy.scope():
+        gan.optimizer.build(gan.trainable_variables)
+    gan.load_weights(path)
+    np.random.set_state(tuple(rng))
+    return epoch
+
+
+def train_gan(generator, discriminator, gan, data, latent_dim, batch_size=128,
+               epochs=100, summary_interval=10, name='gen', checkpoint_interval=1, resume_from=None):
+    """
+    Train a vanilla GAN on full batches, shuffling the dataset before each epoch.
 
     Args:
         generator (tf.keras.Model): The generator model.
@@ -173,123 +202,60 @@ def train_gan(generator, discriminator, gan, data, latent_dim, batch_size=128,
         epochs (int, optional): Number of training epochs. Default is 100.
         batch_size (int, optional): Batch size for training. Default is 128.
         summary_interval (int, optional): Interval for summarizing progress. Default is 10.
-        name (str, optional): The name of the model (default is 'Src2Tar'). Relative path supported. 
+        name (str, optional): Run folder prefix (default is 'gen'). Relative paths supported.
+        checkpoint_interval (int): Save every this many epochs and at the final epoch.
+        resume_from (str or Path): Existing run folder. Use the same models, dataset,
+            latent dimension and batch size. epochs is the total target.
 
     Returns:
         None
     """
-    curr_time = datetime.now().strftime('%Y%m%d%H%M')
-    # creating a folder to store training log, models and outputs  
-    output_folder = f'{name}_{curr_time}'
-    
-    if os.path.exists(output_folder):
-        print('saving to a existing folder')
-    else:
+    if not isinstance(checkpoint_interval, (int, np.integer)) or checkpoint_interval < 1:
+        raise ValueError('checkpoint_interval must be a positive number of epochs.')
+    if batch_size < 1 or len(data) < batch_size:
+        raise ValueError('Provide at least one full batch.')
+
+    config = dict(batch_size=batch_size, data_size=len(data), latent_dim=latent_dim,
+                  shuffle_epoch=True)
+    completed_epochs = 0
+    if resume_from is None:
+        curr_time = datetime.now().strftime('%Y%m%d%H%M')
+        output_folder = f'{name}_{curr_time}'
         os.makedirs(output_folder)
-    
-    log_fileName = os.path.join(output_folder, 'training_log.txt')
-    log_file = utils.training_log(fileName=log_fileName)
-    
-    batch_per_epoch = int(len(data) / batch_size)
-    
-    for epoch in range(epochs):
-
-        for batch in range(batch_per_epoch):
-            idx = np.random.randint(0, len(data), batch_size)
-            X_real = data[idx]
-            #generating class lebels. 1 for real images 
-            y_real = np.ones(shape=(batch_size, 1))
-            
-            d_loss_real, _ = discriminator.train_on_batch(X_real, y_real)
-            X_fake, y_fake = utils.generate_fake_samples(generator, latent_dim, batch_size)
-            d_loss_fake, _ = discriminator.train_on_batch(X_fake, y_fake)
-            
-            X_gan = utils.generate_latent_points(latent_dim, batch_size)
-            y_gan = np.ones(shape=(batch_size, 1))
-            
-            g_loss = gan.train_on_batch(X_gan, y_gan)
-            
-            # tracking the model train loss
-            log_message = (f'Epoch> {epoch+1}/{epochs} > Ite> {batch+1} '
-                  f'dis loss real[{d_loss_real:.3f}] '
-                  f'dis loss fake[{d_loss_fake:.3f}] '
-                  f'gen loss[{g_loss:.3f}] \n')
-            log_file.write(log_message)
-            print(log_message)
-            
-        #save the model and generated output after defined intervals
-        if (epoch+1) % (summary_interval) == 0:
-            utils.evaluate_model_performance(generator, latent_dim, epoch, name=output_folder)
-    
-    log_file.close()
-
-# trainig of gan model 
-# After each epoch dataset is shuffled and batch are extracted so that the
-# entire dataset is used for training
-def train_gan2(generator, discriminator, gan, data, latent_dim, batch_size=128,
-               epochs=100, summary_interval=10, name='gen'):
-    """
-    Train a Generative Adversarial Network (GAN). 
-    After each epoch dataset is shuffled and batch are extracted so that the
-    entire dataset is used for training
-
-    This function trains a GAN by alternating between training the discriminator
-    and the generator. It iterates through the specified number of epochs and
-    updates the models using the given data.
-
-    Args:
-        generator (tf.keras.Model): The generator model.
-        discriminator (tf.keras.Model): The discriminator model.
-        gan (tf.keras.Model): The combined GAN model.
-        data (numpy.ndarray): The training data.
-        latent_dim (int): The dimension of the generator's input noise.
-        epochs (int, optional): Number of training epochs. Default is 100.
-        batch_size (int, optional): Batch size for training. Default is 128.
-        summary_interval (int, optional): Interval for summarizing progress. Default is 10.
-        name (str, optional): The name of the model (default is 'Src2Tar'). Relative path supported. 
-
-    Returns:
-        None
-    """
-    curr_time = datetime.now().strftime('%Y%m%d%H%M')
-    # creating a folder to store training log, models and outputs  
-    output_folder = f'{name}_{curr_time}'
-    
-    if os.path.exists(output_folder):
-        print('saving to a existing folder')
     else:
-        os.makedirs(output_folder)
-    
-    log_fileName = os.path.join(output_folder, 'training_log.txt')
-    log_file = utils.training_log(fileName=log_fileName)
-    
-    batch_per_epoch = int(len(data) / batch_size)
-    
-    for epoch in range(epochs):
-        shuffled_data = shuffle(data)
-        for batch in range(batch_per_epoch):
-            idx = list(range(batch * batch_size, (batch + 1) * batch_size))
-            X_real = shuffled_data[idx]
-            #generating class lebels. 1 for real images 
-            y_real = np.ones(shape=(batch_size, 1))
-            
-            d_loss_real, _ = discriminator.train_on_batch(X_real, y_real)
-            X_fake, y_fake = utils.generate_fake_samples(generator, latent_dim, batch_size)
-            d_loss_fake, _ = discriminator.train_on_batch(X_fake, y_fake)
-            
-            X_gan = utils.generate_latent_points(latent_dim, batch_size)
-            y_gan = np.ones(shape=(batch_size, 1))
-            
-            g_loss = gan.train_on_batch(X_gan, y_gan)
-            # tracking the model train loss
-            log_message = (f'Epoch> {epoch+1}/{epochs} > Ite> {batch+1} '
-                  f'dis loss real[{d_loss_real:.3f}] '
-                  f'dis loss fake[{d_loss_fake:.3f}] '
-                  f'gen loss[{g_loss:.3f}] \n')
-            log_file.write(log_message)
-            print(log_message)
-        #save the model and generated output after defined intervals
-        if (epoch+1) % (summary_interval) == 0:
-            utils.evaluate_model_performance(generator, latent_dim, epoch, name=output_folder)
+        output_folder = os.fspath(resume_from)
+        completed_epochs = _restore_checkpoint(gan, output_folder, config)
 
-    log_file.close()
+    print(f'GAN run folder: {output_folder}', flush=True)
+    batch_per_epoch = len(data) // batch_size
+    with open(os.path.join(output_folder, 'training_log.txt'), 'a') as log_file:
+        if resume_from is not None:
+            print(f'Resuming after checkpoint epoch {completed_epochs}')
+            log_file.write(f'\nResuming after checkpoint epoch {completed_epochs}\n')
+
+        for epoch in range(completed_epochs, epochs):
+            shuffled_data = shuffle(data)
+            for batch in range(batch_per_epoch):
+                start = batch * batch_size
+                X_real = shuffled_data[start:start + batch_size]
+                y_real = np.ones(shape=(batch_size, 1))
+                d_loss_real, _ = discriminator.train_on_batch(X_real, y_real)
+                X_fake, y_fake = utils.generate_fake_samples(generator, latent_dim, batch_size)
+                d_loss_fake, _ = discriminator.train_on_batch(X_fake, y_fake)
+
+                X_gan = utils.generate_latent_points(latent_dim, batch_size)
+                y_gan = np.ones(shape=(batch_size, 1))
+                g_loss = gan.train_on_batch(X_gan, y_gan)
+
+                log_message = (f'Epoch> {epoch+1}/{epochs} > Ite> {batch+1} '
+                               f'dis loss real[{d_loss_real:.3f}] '
+                               f'dis loss fake[{d_loss_fake:.3f}] '
+                               f'gen loss[{g_loss:.3f}] \n')
+                log_file.write(log_message)
+                print(log_message)
+
+            if (epoch + 1) % summary_interval == 0:
+                utils.evaluate_model_performance(generator, latent_dim, epoch, name=output_folder)
+            if (epoch + 1) % checkpoint_interval == 0 or epoch + 1 == epochs:
+                _save_checkpoint(gan, output_folder, epoch + 1, config)
+                log_file.flush()

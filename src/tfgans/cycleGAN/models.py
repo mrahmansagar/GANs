@@ -8,7 +8,9 @@ PhD Researcher | MPI-NAT Goettingen, Germany
 """
 
 # importing necessary libraries 
-import os 
+import os
+import json
+import h5py
 import numpy as np
 from tqdm import tqdm
 
@@ -209,6 +211,10 @@ def build_cycleGAN(gen1, dis, gen2, input_shape, opt=Adam, lr=0.0002, beta1=0.5,
     # others are kept constant. discriminator model is updated while training 
     gen1.trainable = True
     #
+    # Build the standalone discriminator's Adam slots before freezing its weights.
+    if hasattr(getattr(dis, 'optimizer', None), 'build'):
+        with dis.distribute_strategy.scope():
+            dis.optimizer.build(dis.trainable_variables)
     dis.trainable = False
     gen2.trainable = False 
     
@@ -235,12 +241,58 @@ def build_cycleGAN(gen1, dis, gen2, input_shape, opt=Adam, lr=0.0002, beta1=0.5,
     cycleGAN.compile(optimizer=opt(learning_rate=lr, beta_1=beta1), 
                      loss=loss, loss_weights=loss_weights)
     
+    # The other composite will change the shared generators' trainable flags.
+    # Build this optimizer while its own generator is still trainable.
+    if hasattr(cycleGAN.optimizer, 'build'):
+        with cycleGAN.distribute_strategy.scope():
+            cycleGAN.optimizer.build(cycleGAN.trainable_variables)
     return cycleGAN
 
 
 
+def _checkpoint_model(cganA2B, cganB2A):
+    # A single Keras weights file can track both composites, their shared
+    # generators, the two discriminators and all four compiled optimizers.
+    imageA = Input(shape=cganA2B.input_shape[0][1:])
+    imageB = Input(shape=cganB2A.input_shape[0][1:])
+    outputs = cganA2B([imageA, imageB]) + cganB2A([imageB, imageA])
+    return Model([imageA, imageB], outputs)
+
+
+def _save_checkpoint(model, folder, epoch, batch_size, data_sizes, poolA, poolB):
+    temporary = os.path.join(folder, 'checkpoint.tmp.weights.h5')
+    model.save_weights(temporary)
+    with h5py.File(temporary, 'r+') as weights:
+        state = weights.create_group('training_state')
+        state.attrs['epoch'] = epoch
+        state.attrs['batch_size'] = batch_size
+        state.attrs['data_sizes'] = data_sizes
+        state.create_dataset('poolA', data=poolA)
+        state.create_dataset('poolB', data=poolB)
+        # Both minibatch sampling and replay-pool replacement use NumPy.
+        kind, keys, position, has_gauss, cached = np.random.get_state()
+        state.attrs['numpy_rng'] = json.dumps([kind, keys.tolist(), position, has_gauss, cached])
+    os.replace(temporary, os.path.join(folder, 'checkpoint.weights.h5'))
+
+
+def _restore_checkpoint(model, folder, batch_size, data_sizes):
+    path = os.path.join(folder, 'checkpoint.weights.h5')
+    with h5py.File(path, 'r') as weights:
+        state = weights['training_state']
+        if state.attrs['batch_size'] != batch_size or tuple(state.attrs['data_sizes']) != data_sizes:
+            raise ValueError('Resume with the original batch size and both original datasets.')
+        epoch = int(state.attrs['epoch'])
+        poolA = list(state['poolA'][:])
+        poolB = list(state['poolB'][:])
+        rng = json.loads(state.attrs['numpy_rng'])
+    model.load_weights(path)
+    np.random.set_state(tuple(rng))
+    return epoch, poolA, poolB
+
+
 def train_cycleGAN(disA, disB, genA2B, genB2A, cganA2B, cganB2A, dataA, dataB, 
-                   batch_size=1, epochs=10, summary_interval=10, name='cycleGAN', nameA2B='GenA2B', nameB2A='GenB2A'):
+                   batch_size=1, epochs=10, summary_interval=10, name='cycleGAN', nameA2B='GenA2B', nameB2A='GenB2A',
+                   checkpoint_interval=1, resume_from=None):
     """
     Train a CycleGAN model for image-to-image translation.
 
@@ -262,102 +314,124 @@ def train_cycleGAN(disA, disB, genA2B, genB2A, cganA2B, cganB2A, dataA, dataB,
         nameB2A (str, optional): The name of the gen model B2A (default is 'GenB2A'). 
         Relative path supported.
 
+        checkpoint_interval (int): Save every this many epochs and at the final epoch.
+        resume_from (str or Path): Existing run folder. Rebuild the same models
+            and use the original datasets and batch size. epochs is the total target.
+
     Returns:
         None
     """
     
-    curr_time = datetime.now().strftime('%Y%m%d%H%M')
-    
-    # creating a folder to store training log, models and outputs  
-    output_folder = f'{name}_{curr_time}'
-    
-    if os.path.exists(output_folder):
-        print('saving to a existing folder')
-    else:
+    if not isinstance(checkpoint_interval, (int, np.integer)) or checkpoint_interval < 1:
+        raise ValueError('checkpoint_interval must be a positive number of epochs.')
+    data_sizes = (len(dataA), len(dataB))
+    if batch_size < 1 or min(data_sizes) == 0:
+        raise ValueError('Use a positive batch size and provide images in both domains.')
+
+    model = _checkpoint_model(cganA2B, cganB2A)
+    completed_epochs = 0
+    img_poolA, img_poolB = [], []
+    if resume_from is None:
+        curr_time = datetime.now().strftime('%Y%m%d%H%M')
+        output_folder = f'{name}_{curr_time}'
         os.makedirs(output_folder)
-    
+    else:
+        output_folder = os.fspath(resume_from)
+        completed_epochs, img_poolA, img_poolB = _restore_checkpoint(
+            model, output_folder, batch_size, data_sizes)
+        if completed_epochs >= epochs:
+            print(f'Checkpoint already contains {completed_epochs} completed epochs.')
+            return
+
+    print(f'CycleGAN run folder: {output_folder}', flush=True)
     log_fileName = os.path.join(output_folder, 'training_log.txt')
-    log_file = utils.training_log(fileName=log_fileName)
-    
-    log_file.write(f'batch size={batch_size}\n')
-    log_file.write(f'epochs={epochs}\n')
-    log_file.write(f'summary interval={summary_interval}\n')
-    log_file.write(f'data size={len(dataA)}\n') 
-    log_file.write('\n')
-    
-    # output patch shape of the patchGAN discriminator
-    patch_size = disA.output_shape[1]
-    
-    img_poolA = []
-    img_poolB = []
-    
-    batch_per_epoch = int(len(dataA) / batch_size)
-    
-    train_iterations = batch_per_epoch * epochs
-    
-    start_time = datetime.now()
-    
-    for step in tqdm(range(train_iterations), total=train_iterations):
-        # randomly selecting a real sample from both domain 
-        idx = np.random.randint(0, dataA.shape[0], batch_size)
-        X_realA = dataA[idx]
-        X_realB = dataB[idx]
-        # creating labels for them. lebel is 1 for real samples 
-        y_realA = np.ones(shape=(batch_size, patch_size, patch_size, 1))
-        y_realB = np.ones(shape=(batch_size, patch_size, patch_size, 1))
-        
-        # using the batch of real samples generate fake samples with generator models
-        X_fakeA, y_fakeA = mu.generate_fake_samples(genB2A, X_realB, patch_size)
-        X_fakeB, y_fakeB = mu.generate_fake_samples(genA2B, X_realA, patch_size)
-        
-        # maintain the pool with the generated images
-        X_fakeA = mu.update_generated_image_pool(img_poolA, X_fakeA)
-        X_fakeB = mu.update_generated_image_pool(img_poolB, X_fakeB)
-        
-        # train the generator model to generate from domain A to B
-        genA2B_loss, _, _, _, _ = cganA2B.train_on_batch([X_realA, X_realB], [y_realB, X_realB, X_realA, X_realB])
-        # train the discriminator model for B 
-        disB_loss1 = disB.train_on_batch(X_realB, y_realB)
-        disB_loss2 = disB.train_on_batch(X_fakeB, y_fakeB)
-        
-        
-        # train the generator model to generate from domain B to A
-        genB2A_loss, _, _, _, _ = cganB2A.train_on_batch([X_realB, X_realA], [y_realA, X_realA, X_realB, X_realA])
-        # train the discriminator model for A
-        disA_loss1 = disA.train_on_batch(X_realA, y_realA)
-        disA_loss2 = disA.train_on_batch(X_fakeA, y_fakeA)
-          
-        # tracking the model train loss
-        log_message = (f'Epoch> {int(step/batch_per_epoch) +1}/{epochs} > Ite> {step+1}/{train_iterations} '
-              f'disA[{disA_loss1:.5f}, {disA_loss2:.5f}] '
-              f'disB[{disB_loss1:.5f}, {disB_loss2:.5f}] '
-              f'gen[{genA2B_loss:.5f}, {genB2A_loss:.5f}]\n')
-        
-        log_file.write(log_message) 
-        print(log_message)
-        
-        
-        #save the model and generated output after defined intervals
-        if (step+1) % (batch_per_epoch*summary_interval) == 0:
-            mu.evaluate_model_performance(genA2B, dataA, step+1, name=os.path.join(output_folder, nameA2B))
-            mu.evaluate_model_performance(genB2A, dataB, step+1, name=os.path.join(output_folder, nameB2A))
-    
+    with open(log_fileName, 'a') as log_file:
+        if resume_from is not None:
+            log_file.write(f'\nResuming after checkpoint epoch {completed_epochs}\n')
+        log_file.write(f'batch size={batch_size}\n')
+        log_file.write(f'epochs={epochs}\n')
+        log_file.write(f'summary interval={summary_interval}\n')
+        log_file.write(f'data size={len(dataA)}\n')
+        log_file.write('\n')
 
-    end_time = datetime.now()
-    # Calculate the time difference
-    time_diff = end_time - start_time
+        # output patch shape of the patchGAN discriminator
+        patch_size = disA.output_shape[1]
 
-    # Extract days, seconds, and microseconds
-    days = time_diff.days
-    seconds = time_diff.seconds
-    microseconds = time_diff.microseconds
 
-    # Convert seconds to hours, minutes, and seconds
-    hours, remainder = divmod(seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
+        batch_per_epoch = (max(data_sizes) + batch_size - 1) // batch_size
 
-    # Print the time taken for the training 
-    training_time = f'Training Time: {days} days, {hours} hours, {minutes} minutes, {seconds} seconds, {microseconds} microseconds\n'
-    log_file.write('\n')
-    log_file.write(training_time)     
-    log_file.close()
+        train_iterations = batch_per_epoch * epochs
+
+        start_time = datetime.now()
+
+        start_step = completed_epochs * batch_per_epoch
+        for step in tqdm(range(start_step, train_iterations), initial=start_step, total=train_iterations):
+            # randomly selecting a real sample from both domain
+            idx_A = np.random.randint(0, len(dataA), size=batch_size)
+            idx_B = np.random.randint(0, len(dataB), size=batch_size)
+            X_realA = dataA[idx_A]
+            X_realB = dataB[idx_B]
+            # creating labels for them. lebel is 1 for real samples
+            y_realA = np.ones(shape=(batch_size, patch_size, patch_size, 1))
+            y_realB = np.ones(shape=(batch_size, patch_size, patch_size, 1))
+
+            # using the batch of real samples generate fake samples with generator models
+            X_fakeA, y_fakeA = mu.generate_fake_samples(genB2A, X_realB, patch_size)
+            X_fakeB, y_fakeB = mu.generate_fake_samples(genA2B, X_realA, patch_size)
+
+            # maintain the pool with the generated images
+            X_fakeA = mu.update_generated_image_pool(img_poolA, X_fakeA)
+            X_fakeB = mu.update_generated_image_pool(img_poolB, X_fakeB)
+
+            # train the generator model to generate from domain A to B
+            genA2B_loss, _, _, _, _ = cganA2B.train_on_batch([X_realA, X_realB], [y_realB, X_realB, X_realA, X_realB])
+            # train the discriminator model for B
+            disB_loss1 = disB.train_on_batch(X_realB, y_realB)
+            disB_loss2 = disB.train_on_batch(X_fakeB, y_fakeB)
+
+
+            # train the generator model to generate from domain B to A
+            genB2A_loss, _, _, _, _ = cganB2A.train_on_batch([X_realB, X_realA], [y_realA, X_realA, X_realB, X_realA])
+            # train the discriminator model for A
+            disA_loss1 = disA.train_on_batch(X_realA, y_realA)
+            disA_loss2 = disA.train_on_batch(X_fakeA, y_fakeA)
+
+            # tracking the model train loss
+            log_message = (f'Epoch> {int(step/batch_per_epoch) +1}/{epochs} > Ite> {step+1}/{train_iterations} '
+                  f'disA[{disA_loss1:.5f}, {disA_loss2:.5f}] '
+                  f'disB[{disB_loss1:.5f}, {disB_loss2:.5f}] '
+                  f'gen[{genA2B_loss:.5f}, {genB2A_loss:.5f}]\n')
+
+            log_file.write(log_message)
+            print(log_message)
+
+
+            #save the model and generated output after defined intervals
+            if (step+1) % (batch_per_epoch*summary_interval) == 0:
+                mu.evaluate_model_performance(genA2B, dataA, step+1, name=os.path.join(output_folder, nameA2B))
+                mu.evaluate_model_performance(genB2A, dataB, step+1, name=os.path.join(output_folder, nameB2A))
+
+
+            if (step + 1) % batch_per_epoch == 0:
+                epoch = (step + 1) // batch_per_epoch
+                if epoch % checkpoint_interval == 0 or epoch == epochs:
+                    log_file.flush()
+                    _save_checkpoint(model, output_folder, epoch, batch_size, data_sizes, img_poolA, img_poolB)
+
+        end_time = datetime.now()
+        # Calculate the time difference
+        time_diff = end_time - start_time
+
+        # Extract days, seconds, and microseconds
+        days = time_diff.days
+        seconds = time_diff.seconds
+        microseconds = time_diff.microseconds
+
+        # Convert seconds to hours, minutes, and seconds
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+
+        # Print the time taken for the training
+        training_time = f'Training Time: {days} days, {hours} hours, {minutes} minutes, {seconds} seconds, {microseconds} microseconds\n'
+        log_file.write('\n')
+        log_file.write(training_time)

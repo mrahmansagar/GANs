@@ -8,7 +8,8 @@ PhD Researcher | MPI-NAT Goettingen, Germany
 """
 
 # importing necessary libraries 
-import os 
+import os
+import h5py
 import numpy as np
 from tqdm import tqdm
 from datetime import datetime
@@ -24,7 +25,6 @@ from keras.layers import Conv3D, Conv3DTranspose
 from keras.layers import Activation, LeakyReLU
 from keras.layers import BatchNormalization, Dropout
 
-from tfgans import utils
 from tfgans.pix2pix import model_utils as mu
 
 # building the discriminator model 
@@ -269,6 +269,13 @@ def build_pix2pix(generator, discriminator, opt=Adam, lr=0.0002, beta1=0.5,
         keras.models.Model: Combined Pix2Pix model.
     """
     
+    # Keras (2.15) trains the standalone discriminator with its compiled trainable layers. 
+    # Creating Adam's slots for those weights before freezing layers here.
+    dis_optimizer = getattr(discriminator, 'optimizer', None)
+    if hasattr(dis_optimizer, 'build'):
+        with discriminator.distribute_strategy.scope():
+            dis_optimizer.build(discriminator.trainable_variables)
+
     for layer in discriminator.layers:
         if not isinstance(layer, BatchNormalization):
             layer.trainable = False
@@ -292,8 +299,35 @@ def build_pix2pix(generator, discriminator, opt=Adam, lr=0.0002, beta1=0.5,
 
 
 
-def train_pix2pix(gen, dis, cgan, src_data, tar_data, batch_size=1, epochs=10, 
-                   summary_interval=10, name='pix2pix', **eval_kwargs):
+def _save_checkpoint(cgan, output_folder, completed_epochs, batch_size, data_size):
+    # The combined Keras model contains both networks and their compiled optimizers.
+    checkpoint = os.path.join(output_folder, 'checkpoint.weights.h5')
+    temporary = os.path.join(output_folder, 'checkpoint.tmp.weights.h5')
+    cgan.save_weights(temporary)
+    with h5py.File(temporary, 'r+') as weights:
+        weights.attrs['completed_epochs'] = completed_epochs
+        weights.attrs['batch_size'] = batch_size
+        weights.attrs['data_size'] = data_size
+    os.replace(temporary, checkpoint)
+
+
+def _restore_checkpoint(cgan, output_folder, batch_size, data_size):
+    checkpoint = os.path.join(output_folder, 'checkpoint.weights.h5')
+    with h5py.File(checkpoint, 'r') as weights:
+        if weights.attrs['batch_size'] != batch_size or weights.attrs['data_size'] != data_size:
+            raise ValueError('Resume with the original batch size and dataset.')
+        completed_epochs = int(weights.attrs['completed_epochs'])
+
+    # Fresh Adam optimizers need their slot variables before Keras loads the weights.
+    with cgan.distribute_strategy.scope():
+        cgan.optimizer.build(cgan.trainable_variables)
+    cgan.load_weights(checkpoint)
+    return completed_epochs
+
+
+def train_pix2pix(gen, dis, cgan, src_data, tar_data, batch_size=1, epochs=10,
+                   summary_interval=10, name='pix2pix', checkpoint_interval=1,
+                   resume_from=None, **eval_kwargs):
     """
    Train a Pix2Pix model.
 
@@ -307,83 +341,101 @@ def train_pix2pix(gen, dis, cgan, src_data, tar_data, batch_size=1, epochs=10,
        epochs (int, optional): The number of training epochs (default is 10).
        summary_interval (int, optional): The interval for summarizing model performance (default is 10).
        name (str, optional): The name of the model (default is 'pix2pix'). Relative path supported.
+       checkpoint_interval (int): Save training state every this many epochs and at the final epoch.
+       resume_from (str or Path, optional): Existing run folder. Rebuild the same models
+           and pass the same paired dataset and batch size. epochs is the total target.
 
    Returns:
        None
    """
-    curr_time = datetime.now().strftime('%Y%m%d%H%M')
-    
-    # creating a folder to store training log, models and outputs  
-    output_folder = f'{name}_{curr_time}'
-    
-    if os.path.exists(output_folder):
-        print('saving to a existing folder')
-    else:
+    if not isinstance(checkpoint_interval, (int, np.integer)) or checkpoint_interval < 1:
+        raise ValueError('checkpoint_interval must be a positive number of epochs.')
+    if batch_size < 1 or len(src_data) < batch_size or len(src_data) != len(tar_data):
+        raise ValueError('Provide paired datasets with at least one full batch.')
+
+    completed_epochs = 0
+    if resume_from is None:
+        curr_time = datetime.now().strftime('%Y%m%d%H%M')
+        output_folder = f'{name}_{curr_time}'
         os.makedirs(output_folder)
-    
+    else:
+        output_folder = os.fspath(resume_from)
+        completed_epochs = _restore_checkpoint(cgan, output_folder, batch_size, len(src_data))
+        if completed_epochs >= epochs:
+            print(f'Checkpoint already contains {completed_epochs} completed epochs.')
+            return
+
+    print(f'Pix2pix run folder: {output_folder}', flush=True)
     log_fileName = os.path.join(output_folder, 'training_log.txt')
-    log_file = utils.training_log(fileName=log_fileName)
-    
-    log_file.write(f'batch size={batch_size}\n')
-    log_file.write(f'epochs={epochs}\n')
-    log_file.write(f'summary interval={summary_interval}\n')
-    log_file.write(f'data size={len(src_data)}\n')  
-    log_file.write('\n')
-    
-    # output patch shape of the patchGAN discriminator
-    patch_size = dis.output_shape[1:]
-    
-    batch_per_epoch = int(len(src_data) / batch_size)
-    
-    train_iterations = batch_per_epoch * epochs
-    
-    start_time = datetime.now()
-    
-    for step in tqdm(range(train_iterations), total=train_iterations):
-        idx = np.random.randint(0, src_data.shape[0], batch_size)
-        X_src = src_data[idx]
-        X_tar = tar_data[idx]
-        y_real = np.ones(shape=(batch_size, *patch_size))        
-        
-        #train on real sample
-        d_real = dis.train_on_batch([X_src, X_tar], y_real, return_dict=True)
-        #train on fake sample
-        X_tar_fake, y_fake = mu.generate_fake_samples(gen, X_src, patch_size)
-        
-        d_fake = dis.train_on_batch([X_src, X_tar_fake], y_fake, return_dict=True)
+    with open(log_fileName, 'a') as log_file:
+        if resume_from is not None:
+            log_file.write(f'\nResuming after checkpoint epoch {completed_epochs}\n')
+        log_file.write(f'batch size={batch_size}\n')
+        log_file.write(f'epochs={epochs}\n')
+        log_file.write(f'summary interval={summary_interval}\n')
+        log_file.write(f'data size={len(src_data)}\n')
+        log_file.write('\n')
 
-        # update the generator model 
-        g_loss, _, _ = cgan.train_on_batch(X_src, [y_real, X_tar])
-        
-        
-        # tracking the model train loss
-        log_message = (f'Epoch> {int(step/batch_per_epoch) +1}/{epochs} > Ite> {step+1}> '
-              f'dis_real:[{",".join([f"{key}={value:.5f}" for key, value in d_real.items()])}]> '
-              f'dis_fake:[{",".join([f"{key}={value:.5f}" for key, value in d_fake.items()])}]> '
-              f'gen_loss:[{g_loss:.5f}]\n')
-        
-        log_file.write(log_message) 
-        print(log_message)
-        
-        #save the model and generated output after defined intervals
-        if (step+1) % (batch_per_epoch*summary_interval) == 0:
-            mu.evaluate_model_performance(gen, src_data, step+1, name=output_folder, **eval_kwargs)
-    
-    end_time = datetime.now()
-    # Calculate the time difference
-    time_diff = end_time - start_time
+        # output patch shape of the patchGAN discriminator
+        patch_size = dis.output_shape[1:]
 
-    # Extract days, seconds, and microseconds
-    days = time_diff.days
-    seconds = time_diff.seconds
-    microseconds = time_diff.microseconds
+        batch_per_epoch = int(len(src_data) / batch_size)
 
-    # Convert seconds to hours, minutes, and seconds
-    hours, remainder = divmod(seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
+        train_iterations = batch_per_epoch * epochs
 
-    # Print the time taken for the training 
-    training_time = f'Training Time: {days} days, {hours} hours, {minutes} minutes, {seconds} seconds, {microseconds} microseconds\n'
-    log_file.write('\n')
-    log_file.write(training_time)    
-    log_file.close()
+        start_time = datetime.now()
+
+        start_step = completed_epochs * batch_per_epoch
+        for step in tqdm(range(start_step, train_iterations), initial=start_step, total=train_iterations):
+            idx = np.random.randint(0, src_data.shape[0], batch_size)
+            X_src = src_data[idx]
+            X_tar = tar_data[idx]
+            y_real = np.ones(shape=(batch_size, *patch_size))
+
+            #train on real sample
+            d_real = dis.train_on_batch([X_src, X_tar], y_real, return_dict=True)
+            #train on fake sample
+            X_tar_fake, y_fake = mu.generate_fake_samples(gen, X_src, patch_size)
+
+            d_fake = dis.train_on_batch([X_src, X_tar_fake], y_fake, return_dict=True)
+
+            # update the generator model
+            g_loss, _, _ = cgan.train_on_batch(X_src, [y_real, X_tar])
+
+
+            # tracking the model train loss
+            log_message = (f'Epoch> {int(step/batch_per_epoch) +1}/{epochs} > Ite> {step+1}> '
+                  f'dis_real:[{",".join([f"{key}={value:.5f}" for key, value in d_real.items()])}]> '
+                  f'dis_fake:[{",".join([f"{key}={value:.5f}" for key, value in d_fake.items()])}]> '
+                  f'gen_loss:[{g_loss:.5f}]\n')
+
+            log_file.write(log_message)
+            print(log_message)
+
+            if (step + 1) % batch_per_epoch == 0:
+                epoch = (step + 1) // batch_per_epoch
+                if epoch % checkpoint_interval == 0 or epoch == epochs:
+                    log_file.flush()
+                    _save_checkpoint(cgan, output_folder, epoch, batch_size, len(src_data))
+
+            #save the model and generated output after defined intervals
+            if (step+1) % (batch_per_epoch*summary_interval) == 0:
+                mu.evaluate_model_performance(gen, src_data, step+1, name=output_folder, **eval_kwargs)
+
+        end_time = datetime.now()
+        # Calculate the time difference
+        time_diff = end_time - start_time
+
+        # Extract days, seconds, and microseconds
+        days = time_diff.days
+        seconds = time_diff.seconds
+        microseconds = time_diff.microseconds
+
+        # Convert seconds to hours, minutes, and seconds
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+
+        # Print the time taken for the training
+        training_time = f'Training Time: {days} days, {hours} hours, {minutes} minutes, {seconds} seconds, {microseconds} microseconds\n'
+        log_file.write('\n')
+        log_file.write(training_time)
